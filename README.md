@@ -160,6 +160,7 @@ You can use pipx to install the latest version on PyPI or the git repository for
   python3 -m pip install --user pipx
   ~/.local/bin/pipx ensurepath
   ```
+* openSUSE: `sudo zypper install python3-pip python3-setuptools python3-virtualenv python3-pipx`
 
 Close and reopen your terminal. After that, you can install Protontricks.
 
@@ -197,6 +198,7 @@ You can use pip to install the latest version on PyPI or the git repository. Thi
 * Debian-based (Ubuntu, Linux Mint): `sudo apt install python3-pip python3-setuptools`
 * Fedora: `sudo dnf install python3-pip python3-setuptools`
 * Gentoo: `sudo emerge -av dev-python/pip dev-python/setuptools`
+* openSUSE: `sudo zypper install python3-pip python3-setuptools`
 
 To install the latest release using `pip`:
 ```sh
