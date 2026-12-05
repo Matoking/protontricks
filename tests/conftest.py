@@ -236,14 +236,15 @@ def shortcut_factory(steam_dir, steam_user):
 
     def func(
             install_dir, name, steamid64=None, appid_in_vdf=False, appid=None,
-            icon_path=None):
+            icon_path=None, launch_options=None):
         if not steamid64:
             steamid64 = steam_user
 
         # Update shortcuts.vdf first
         steamid3 = int(steamid64) & 0xffffffff
         shortcuts_by_user[steamid3].append({
-            "install_dir": install_dir, "name": name, "appid": appid
+            "install_dir": install_dir, "name": name, "appid": appid,
+            "launch_options": launch_options
         })
 
         shortcut_path = (
@@ -256,6 +257,7 @@ def shortcut_factory(steam_dir, steam_user):
             install_dir_ = shortcut_data["install_dir"]
             name_ = shortcut_data["name"]
             appid_ = shortcut_data["appid"]
+            launch_options_ = shortcut_data["launch_options"]
 
             entry = {
                 "AppName": name_,
@@ -283,6 +285,9 @@ def shortcut_factory(steam_dir, steam_user):
 
             if icon_path:
                 entry["icon"] = icon_path
+
+            if launch_options_ is not None:
+                entry["LaunchOptions"] = launch_options_
 
             data["shortcuts"][str(shortcut_id)] = entry
 

@@ -11,7 +11,9 @@ from protontricks.steam import (SteamApp, _get_steamapps_subdirs,
                                 find_steam_compat_tool_app,
                                 find_steam_installations, find_steam_path,
                                 get_custom_compat_tool_installations,
-                                get_custom_windows_shortcuts, get_steam_apps,
+                                get_custom_windows_shortcuts,
+                                get_shortcut_launch_options_prefix,
+                                get_steam_apps,
                                 get_steam_lib_paths, get_tool_appid,
                                 iter_appinfo_sections)
 
@@ -1633,6 +1635,76 @@ class TestGetWindowsShortcuts:
             "Shortcut fakegame.exe (4149337689) does not have a prefix"
             in record.message
         )
+
+    @pytest.mark.parametrize("launch_options,prefix_dir", [
+        ("STEAM_COMPAT_DATA_PATH={path} %command%", "pfx"),
+        ("WINEPREFIX={path} %command%", ""),
+    ])
+    def test_get_custom_windows_shortcuts_launch_options_prefix(
+            self, steam_dir, shortcut_factory, tmp_path, launch_options,
+            prefix_dir):
+        """
+        Retrieve custom Windows shortcut using the prefix set in its
+        launch options instead of compatdata
+        """
+        prefix_path = tmp_path / prefix_dir
+        prefix_path.mkdir(exist_ok=True)
+        (prefix_path / "system.reg").touch()
+
+        shortcut_factory(
+            install_dir="fake/path/", name="fakegame.exe",
+            appid_in_vdf=True,
+            launch_options=launch_options.format(path=tmp_path)
+        )
+        shutil.rmtree(steam_dir / "steamapps" / "compatdata" / "4149337689")
+
+        shortcut_apps = get_custom_windows_shortcuts(
+            steam_dir, steam_lib_paths=[steam_dir]
+        )
+
+        assert len(shortcut_apps) == 1
+        assert shortcut_apps[0].prefix_path == prefix_path
+        assert shortcut_apps[0].is_windows_app
+
+    def test_get_custom_windows_shortcuts_launch_options_prefix_missing(
+            self, steam_dir, shortcut_factory, tmp_path):
+        """
+        Retrieve custom Windows shortcut from compatdata if the prefix set
+        in its launch options does not exist
+        """
+        shortcut_factory(
+            install_dir="fake/path/", name="fakegame.exe",
+            appid_in_vdf=True,
+            launch_options=f"WINEPREFIX={tmp_path / 'missing'} %command%"
+        )
+
+        shortcut_apps = get_custom_windows_shortcuts(
+            steam_dir, steam_lib_paths=[steam_dir]
+        )
+
+        assert len(shortcut_apps) == 1
+        assert shortcut_apps[0].prefix_path == (
+            steam_dir / "steamapps" / "compatdata" / "4149337689" / "pfx"
+        )
+
+
+@pytest.mark.parametrize("launch_options,expected", [
+    ("", None),
+    ("WINEPREFIX=/prefix", None),
+    ("%command% WINEPREFIX=/prefix", None),
+    ("gamemoderun WINEPREFIX=/prefix %command%", None),
+    ("WINEPREFIX='/prefix %command%", None),
+    ("DXVK_HUD=1 WINEPREFIX='/my prefix' %command% -arg", "/my prefix"),
+    ("STEAM_COMPAT_DATA_PATH=/data %command%", "/data/pfx"),
+    ("WINEPREFIX=/prefix STEAM_COMPAT_DATA_PATH=/data %command%", "/data/pfx"),
+])
+def test_get_shortcut_launch_options_prefix(launch_options, expected):
+    """
+    Get the prefix set in a shortcut's launch options
+    """
+    result = get_shortcut_launch_options_prefix(launch_options)
+
+    assert result == (Path(expected) if expected else None)
 
 
 def test_parse_appinfo_v41():
