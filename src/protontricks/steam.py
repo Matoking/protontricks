@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import shlex
 import string
 import struct
 import zlib
@@ -116,10 +117,14 @@ class SteamApp(object):
             return False
 
         # 'pfx' directory is incomplete until the game has been launched
-        # once, so check for 'pfx.lock' as well
+        # once, so check for 'pfx.lock' as well. A plain Wine prefix has
+        # no 'pfx.lock', so check for 'system.reg' instead.
         return (
             self.prefix_path.is_dir()
-            and (self.prefix_path.parent / "pfx.lock").is_file()
+            and (
+                (self.prefix_path.parent / "pfx.lock").is_file()
+                or (self.prefix_path / "system.reg").is_file()
+            )
         )
 
     def name_contains(self, s):
@@ -1680,6 +1685,38 @@ def get_appid_from_shortcut(target, name):
     return result >> 32
 
 
+def get_shortcut_launch_options_prefix(launch_options):
+    """
+    Get the Wine prefix set before '%command%' in a non-Steam shortcut's
+    launch options, if any
+    """
+    if "%command%" not in launch_options:
+        return None
+
+    try:
+        words = shlex.split(launch_options)
+    except ValueError:
+        return None
+
+    env = {}
+    for word in words:
+        name, sep, value = word.partition("=")
+        if not sep:
+            break
+
+        env[name] = os.path.expanduser(value)
+
+    if env.get("STEAM_COMPAT_DATA_PATH"):
+        return Path(env["STEAM_COMPAT_DATA_PATH"]) / "pfx"
+
+    # Proton replaces WINEPREFIX, so this is only used by launchers that
+    # run Wine themselves
+    if env.get("WINEPREFIX"):
+        return Path(env["WINEPREFIX"])
+
+    return None
+
+
 def get_custom_windows_shortcuts(steam_path, steam_lib_paths):
     """
     Get a list of custom shortcuts for Windows applications as a list
@@ -1727,9 +1764,14 @@ def get_custom_windows_shortcuts(steam_path, steam_lib_paths):
                 target=shortcut_data["exe"], name=shortcut_data["appname"]
             )
 
-        prefix_path = find_appid_proton_prefix(
-            appid=appid, steam_lib_paths=steam_lib_paths
+        prefix_path = get_shortcut_launch_options_prefix(
+            shortcut_data.get("launchoptions", "")
         )
+        if not prefix_path or not prefix_path.is_dir():
+            prefix_path = find_appid_proton_prefix(
+                appid=appid, steam_lib_paths=steam_lib_paths
+            )
+
         if not prefix_path:
             logger.info(
                 "Shortcut %s (%s) does not have a prefix. "
