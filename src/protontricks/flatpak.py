@@ -160,9 +160,14 @@ def get_inaccessible_paths(paths):
 
     paths = [Path(path).resolve() for path in paths]
 
-    # Resolve the mounted filesystems
+    # Resolve the mounted filesystems. Resolve symlinks as well, since the
+    # paths we compare against are resolved too. Without this, a home
+    # directory under a symlink (for example /home -> /var/home on Fedora
+    # Atomic desktops) makes every path under '~' appear inaccessible.
     mounted_paths = [_map_path(path) for path in mounted_paths]
-    mounted_paths = list(filter(bool, mounted_paths))
+    mounted_paths = [
+        Path(path).resolve() for path in mounted_paths if path
+    ]
 
     return [
         Path(path) for path in paths

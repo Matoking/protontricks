@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+### Fixed
+ - Fix false "inaccessible path" warning in the Flatpak version when the home directory is reached through a symlink, such as `/home` -> `/var/home` on Fedora Atomic desktops
+
 ## [1.15.2] - 2026-11-28
 ### Fixed
  - Fix crash due to Protontricks not properly parsing variable-length fields in appinfo V42 ('2A') files
