@@ -131,6 +131,47 @@ class TestGetInaccessiblePaths:
         assert len(inaccessible_paths) == 1
         assert str(inaccessible_paths[0]) == str(home_dir / "fake_path_2")
 
+    @pytest.mark.parametrize("filesystems", ["~/.local/share/Steam", "home"])
+    def test_flatpak_home_symlink(self, monkeypatch, tmp_path, filesystems):
+        """
+        Test that paths under the home directory are accessible when the
+        home directory is reached through a symlink, such as
+        /home -> /var/home on Fedora Atomic desktops
+        """
+        root = tmp_path / "root"
+        real_home = root / "var" / "home" / "fakeuser"
+        steam_dir = real_home / ".local" / "share" / "Steam"
+        steam_dir.mkdir(parents=True)
+        (root / "home").symlink_to(root / "var" / "home")
+
+        symlink_home = root / "home" / "fakeuser"
+        monkeypatch.setenv("HOME", str(symlink_home))
+
+        flatpak_info_path = tmp_path / "flatpak-info"
+
+        flatpak_info_path.write_text(
+            "[Application]\n"
+            "name=fake.flatpak.Protontricks\n"
+            "\n"
+            "[Instance]\n"
+            "flatpak-version=1.12.1\n"
+            "\n"
+            "[Context]\n"
+            f"filesystems={filesystems};"
+        )
+        monkeypatch.setattr(
+            "protontricks.flatpak.FLATPAK_INFO_PATH", str(flatpak_info_path)
+        )
+
+        inaccessible_paths = get_inaccessible_paths([
+            str(symlink_home / ".local/share/Steam"),
+            str(steam_dir / "steamapps"),
+            "/mnt/SSD_A"
+        ])
+
+        assert len(inaccessible_paths) == 1
+        assert str(inaccessible_paths[0]) == "/mnt/SSD_A"
+
     def test_flatpak_host(self, monkeypatch, tmp_path, home_dir):
         """
         Test that 'host' filesystem permission grants permission to the
