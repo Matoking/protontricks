@@ -1698,15 +1698,28 @@ def get_custom_windows_shortcuts(steam_path, steam_lib_paths):
         vdf_data = lower_dict(
             vdf.binary_loads(content, raise_on_remaining=False)
         )
+        # Access the mapping here so a missing or invalid "shortcuts" key is
+        # handled the same way as a parse error.
+        shortcuts = vdf_data["shortcuts"]
+        shortcut_items = shortcuts.items()
     except IOError:
         logger.info(
             "Couldn't find custom shortcuts. Maybe none have been created yet?"
         )
         return []
+    except (AttributeError, KeyError, SyntaxError, TypeError):
+        # Malformed shortcuts.vdf files (eg. modified by external tools) should
+        # not prevent Protontricks from starting.
+        logger.warning(
+            "Couldn't parse custom shortcuts at %s. Custom shortcuts "
+            "won't be detected.",
+            shortcuts_path
+        )
+        return []
 
     steam_apps = []
 
-    for shortcut_id, shortcut_data in vdf_data["shortcuts"].items():
+    for shortcut_id, shortcut_data in shortcut_items:
         # The "exe" field can also be "Exe". Account for this by making
         # all field names lowercase
         shortcut_data = lower_dict(shortcut_data)
