@@ -255,6 +255,111 @@ class TestSteamApp:
             steam_lib_paths=[]
         ) is None
 
+    def test_steam_appmanifest_missing_name_and_userconfig(
+            self, steam_app_factory, steam_dir, steam_root, caplog):
+        """
+        Ensure an appmanifest missing both 'name' and 'userconfig' is skipped
+        instead of crashing.
+
+        Regression test for #475
+        """
+        steam_app_factory(name="Fake game", appid=10)
+
+        appmanifest_path = steam_dir / "steamapps" / "appmanifest_20.acf"
+        appmanifest_path.write_text(
+            vdf.dumps({
+                "AppState": {
+                    "appid": 20,
+                    "installdir": "Nameless game"
+                }
+            })
+        )
+
+        assert SteamApp.from_appmanifest(
+            path=appmanifest_path,
+            steam_lib_paths=[]
+        ) is None
+
+        assert any(
+            record.levelname == "WARNING"
+            and "missing 'name' field" in record.getMessage()
+            for record in caplog.records
+        )
+
+        steam_apps = get_steam_apps(
+            steam_root=steam_root,
+            steam_path=steam_dir,
+            steam_lib_paths=[steam_dir]
+        )
+        assert any(app.appid == 10 for app in steam_apps)
+        assert not any(app.appid == 20 for app in steam_apps)
+
+    def test_steam_appmanifest_userconfig_missing_name(
+            self, steam_app_factory, caplog):
+        """
+        Ensure an appmanifest with 'userconfig' present but missing
+        'userconfig/name' is skipped instead of crashing.
+
+        Regression test for #475
+        """
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        appmanifest_path = \
+            Path(steam_app.install_path).parent.parent / "appmanifest_10.acf"
+        data = vdf.loads(appmanifest_path.read_text())
+
+        del data["AppState"]["name"]
+        data["AppState"]["userconfig"] = {}
+
+        appmanifest_path.write_text(vdf.dumps(data))
+
+        assert SteamApp.from_appmanifest(
+            path=appmanifest_path,
+            steam_lib_paths=[]
+        ) is None
+
+        assert any(
+            record.levelname == "WARNING"
+            and "missing 'name' field" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "app_state",
+        [
+            {"name": "Fake game", "installdir": "Fake game"},
+            {
+                "name": "Fake game",
+                "installdir": "Fake game",
+                "appid": "not-an-integer"
+            },
+        ]
+    )
+    def test_steam_appmanifest_missing_or_invalid_appid(
+            self, steam_app_factory, caplog, app_state):
+        """
+        Ensure an appmanifest missing 'appid' or with a non-integer 'appid'
+        is skipped instead of crashing.
+
+        Regression test for #475
+        """
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        appmanifest_path = \
+            Path(steam_app.install_path).parent.parent / "appmanifest_10.acf"
+        appmanifest_path.write_text(vdf.dumps({"AppState": app_state}))
+
+        assert SteamApp.from_appmanifest(
+            path=appmanifest_path,
+            steam_lib_paths=[]
+        ) is None
+
+        assert any(
+            record.levelname == "WARNING"
+            and "missing 'appid' field" in record.getMessage()
+            for record in caplog.records
+        )
+
     def teststeam_appmanifest_stateflags_uninstalled(self, steam_app_factory):
         """"
         Ensure an appmanifest file with the "uninstalled" state flag set
