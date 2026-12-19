@@ -1634,6 +1634,67 @@ class TestGetWindowsShortcuts:
             in record.message
         )
 
+    def test_get_custom_windows_shortcuts_malformed_vdf(
+            self, steam_dir, steam_user, caplog):
+        """
+        Malformed binary shortcuts.vdf is skipped with a warning instead of
+        crashing Protontricks.
+        """
+        steamid3 = int(steam_user) & 0xffffffff
+        shortcuts_path = (
+            steam_dir / "userdata" / str(steamid3) / "config"
+            / "shortcuts.vdf"
+        )
+        shortcuts_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Corrupt a valid binary VDF so vdf.binary_loads raises SyntaxError
+        # ("Unknown data type"), matching issue #431.
+        content = bytearray(
+            vdf.binary_dumps({"shortcuts": {"0": {"appname": "x"}}})
+        )
+        content[0] = ord("3")
+        shortcuts_path.write_bytes(bytes(content))
+
+        shortcut_apps = get_custom_windows_shortcuts(
+            steam_dir, steam_lib_paths=[steam_dir]
+        )
+
+        assert not shortcut_apps
+
+        record = next(
+            record for record in caplog.records
+            if "Couldn't parse custom shortcuts" in record.message
+        )
+        assert record.levelname == "WARNING"
+        assert str(shortcuts_path) in record.message
+
+    def test_get_custom_windows_shortcuts_missing_shortcuts_key(
+            self, steam_dir, steam_user, caplog):
+        """
+        A valid binary shortcuts.vdf that is missing the "shortcuts" key is
+        skipped with a warning instead of crashing Protontricks.
+        """
+        steamid3 = int(steam_user) & 0xffffffff
+        shortcuts_path = (
+            steam_dir / "userdata" / str(steamid3) / "config"
+            / "shortcuts.vdf"
+        )
+        shortcuts_path.parent.mkdir(parents=True, exist_ok=True)
+        shortcuts_path.write_bytes(vdf.binary_dumps({"not_shortcuts": {}}))
+
+        shortcut_apps = get_custom_windows_shortcuts(
+            steam_dir, steam_lib_paths=[steam_dir]
+        )
+
+        assert not shortcut_apps
+
+        record = next(
+            record for record in caplog.records
+            if "Couldn't parse custom shortcuts" in record.message
+        )
+        assert record.levelname == "WARNING"
+        assert str(shortcuts_path) in record.message
+
 
 def test_parse_appinfo_v41():
     """
