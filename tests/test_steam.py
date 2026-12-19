@@ -1696,3 +1696,438 @@ def test_get_steamapps_subdirs(steam_dir, steam_library_factory):
 
     assert len(steamapps_dirs) == 4
     assert steamapps_dirs[0].name == "steamapps"
+
+
+def _deny_path_access(
+        monkeypatch, denied_paths, deny_iterdir=True, deny_is_dir=False,
+        deny_glob=False, deny_stat_children=False):
+    """
+    Simulate missing read/traverse permission for the given paths.
+
+    Tests cannot rely on chmod because they may run as root, which bypasses
+    permission checks. Monkeypatch pathlib instead so the same PermissionError
+    is raised regardless of the current user.
+    """
+    denied_paths = {Path(path) for path in denied_paths}
+
+    def _is_denied(path):
+        path = Path(path)
+        if path in denied_paths:
+            return True
+        if deny_stat_children:
+            return any(denied in path.parents for denied in denied_paths)
+        return False
+
+    def _permission_error(path):
+        return PermissionError(13, "Permission denied", str(path))
+
+    if deny_iterdir:
+        original_iterdir = Path.iterdir
+
+        def _mock_iterdir(self):
+            if _is_denied(self):
+                raise _permission_error(self)
+            return original_iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", _mock_iterdir)
+
+    if deny_is_dir:
+        original_is_dir = Path.is_dir
+
+        def _mock_is_dir(self):
+            if _is_denied(self):
+                raise _permission_error(self)
+            return original_is_dir(self)
+
+        monkeypatch.setattr(Path, "is_dir", _mock_is_dir)
+
+    if deny_glob:
+        original_glob = Path.glob
+
+        def _mock_glob(self, pattern):
+            if _is_denied(self):
+                raise _permission_error(self)
+            return original_glob(self, pattern)
+
+        monkeypatch.setattr(Path, "glob", _mock_glob)
+
+
+def test_get_steamapps_subdirs_permission_denied(
+        steam_library_factory, monkeypatch, caplog):
+    """
+    Ensure an unreadable Steam library folder is skipped instead of raising
+    PermissionError.
+
+    Regression test for #277
+    """
+    library = steam_library_factory("UnreadableLibrary")
+    (library / "steamapps").mkdir()
+
+    _deny_path_access(monkeypatch, [library])
+
+    assert _get_steamapps_subdirs(library) == []
+    assert any(
+        record.levelname == "WARNING"
+        and (
+            f"Skipping Steam library folder {library} due to insufficient "
+            "permissions"
+        ) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_get_steamapps_subdirs_missing_directory(tmp_path):
+    """
+    Ensure a missing Steam library folder still returns an empty list
+    """
+    assert _get_steamapps_subdirs(tmp_path / "missing") == []
+
+
+class TestUnreadableSteamLibraryFolders:
+    def test_find_steam_installations_permission_denied(
+            self, steam_dir, steam_root, tmp_path, monkeypatch, caplog):
+        """
+        Ensure Steam installation discovery skips a STEAM_DIR that exists
+        but cannot be accessed.
+
+        Regression test for #277
+        """
+        custom_path = tmp_path / "custom_steam"
+        custom_path.mkdir()
+        (custom_path / "steamapps").mkdir()
+        (custom_path / "ubuntu12_32").mkdir()
+
+        monkeypatch.setenv("STEAM_DIR", str(custom_path))
+        _deny_path_access(monkeypatch, [custom_path])
+
+        assert find_steam_installations() == []
+        assert any(
+            record.levelname == "WARNING"
+            and (
+                f"Skipping Steam directory {custom_path} due to insufficient "
+                "permissions"
+            ) in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_find_steam_installations_runtime_permission_denied(
+            self, steam_dir, tmp_path, monkeypatch, caplog):
+        """
+        Ensure Steam installation discovery handles PermissionError when
+        checking for the Steam Runtime directory
+        """
+        custom_path = tmp_path / "custom_steam"
+        custom_path.mkdir()
+        (custom_path / "steamapps").mkdir()
+        (custom_path / "ubuntu12_32").mkdir()
+
+        monkeypatch.setenv("STEAM_DIR", str(custom_path))
+        _deny_path_access(
+            monkeypatch, [custom_path / "ubuntu12_32"],
+            deny_iterdir=False, deny_is_dir=True
+        )
+
+        assert find_steam_installations() == []
+        assert any(
+            record.levelname == "WARNING"
+            and "Could not check Steam runtime directory"
+            in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_get_steam_lib_paths_unreadable_library(
+            self, steam_dir, steam_library_factory, monkeypatch):
+        """
+        Ensure an unreadable Steam library folder listed in
+        libraryfolders.vdf is still returned so later discovery can skip it
+        with a warning, matching missing-directory behavior.
+
+        Regression test for #277 and #336
+        """
+        library_dir = steam_library_factory("UnreadableLibrary")
+        (library_dir / "steamapps").mkdir()
+
+        _deny_path_access(monkeypatch, [library_dir])
+
+        lib_paths = get_steam_lib_paths(steam_dir)
+
+        assert steam_dir in lib_paths
+        assert library_dir in lib_paths
+
+    def test_get_steam_apps_unreadable_library_folder(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            steam_root, monkeypatch, caplog):
+        """
+        Ensure get_steam_apps skips a Steam library folder that exists but
+        cannot be listed, while still returning apps from readable libraries.
+
+        Regression test for #277
+        """
+        steam_app_factory(name="Readable game", appid=10)
+        library_dir = steam_library_factory("UnreadableLibrary")
+        (library_dir / "steamapps").mkdir()
+        steam_app_factory(
+            name="Hidden game", appid=20, library_dir=library_dir
+        )
+
+        _deny_path_access(monkeypatch, [library_dir])
+
+        steam_apps = get_steam_apps(
+            steam_root=steam_root,
+            steam_path=steam_dir,
+            steam_lib_paths=[steam_dir, library_dir]
+        )
+
+        assert any(app.name == "Readable game" for app in steam_apps)
+        assert not any(app.name == "Hidden game" for app in steam_apps)
+        assert any(
+            record.levelname == "WARNING"
+            and "insufficient permissions" in record.getMessage()
+            and str(library_dir) in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_get_steam_apps_unreadable_library_parent(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            steam_root, monkeypatch, caplog):
+        """
+        Ensure get_steam_apps skips a library folder whose parent directory
+        cannot be traversed, matching the existing PermissionError handling
+        for Path.is_dir().
+
+        Regression test for #336
+        """
+        steam_app_factory(name="Readable game", appid=10)
+        library_dir = steam_library_factory("MountedLibrary")
+        (library_dir / "steamapps").mkdir()
+
+        _deny_path_access(
+            monkeypatch, [library_dir], deny_iterdir=True, deny_is_dir=True
+        )
+
+        steam_apps = get_steam_apps(
+            steam_root=steam_root,
+            steam_path=steam_dir,
+            steam_lib_paths=[steam_dir, library_dir]
+        )
+
+        assert any(app.name == "Readable game" for app in steam_apps)
+        assert any(
+            record.levelname == "WARNING"
+            and (
+                f"Skipping library folder {library_dir} due to insufficient "
+                "permissions"
+            ) in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_get_steam_apps_unreadable_steamapps_dir(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            steam_root, monkeypatch, caplog):
+        """
+        Ensure an unreadable 'steamapps' directory is skipped without
+        crashing while apps in other libraries are still discovered.
+
+        Regression test for #277
+        """
+        steam_app_factory(name="Readable game", appid=10)
+        library_dir = steam_library_factory("UnreadableSteamApps")
+        steamapps_dir = library_dir / "steamapps"
+        steamapps_dir.mkdir()
+        steam_app_factory(
+            name="Hidden game", appid=20, library_dir=library_dir
+        )
+
+        _deny_path_access(
+            monkeypatch, [steamapps_dir],
+            deny_iterdir=True, deny_glob=True, deny_stat_children=True,
+            deny_is_dir=True
+        )
+
+        steam_apps = get_steam_apps(
+            steam_root=steam_root,
+            steam_path=steam_dir,
+            steam_lib_paths=[steam_dir, library_dir]
+        )
+
+        assert any(app.name == "Readable game" for app in steam_apps)
+        assert not any(app.name == "Hidden game" for app in steam_apps)
+        assert any(
+            record.levelname == "WARNING"
+            and "insufficient permissions" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_find_appid_proton_prefix_unreadable_library(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            monkeypatch):
+        """
+        Ensure Proton prefix discovery skips an unreadable Steam library
+        folder and still finds prefixes in readable libraries.
+
+        Regression test for #277
+        """
+        library_dir = steam_library_factory("UnreadableLibrary")
+        (library_dir / "steamapps").mkdir()
+        steam_app_factory(name="Test game", appid=10)
+
+        _deny_path_access(monkeypatch, [library_dir])
+
+        path = find_appid_proton_prefix(
+            appid=10, steam_lib_paths=[library_dir, steam_dir]
+        )
+
+        assert path == steam_dir / "steamapps" / "compatdata" / "10" / "pfx"
+
+    def test_find_appid_proton_prefix_unreadable_steamapps(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            monkeypatch, caplog):
+        """
+        Ensure Proton prefix discovery skips a library whose 'steamapps'
+        directory cannot be traversed.
+
+        Regression test for #277
+        """
+        library_dir = steam_library_factory("UnreadableSteamApps")
+        steamapps_dir = library_dir / "steamapps"
+        steamapps_dir.mkdir()
+        steam_app_factory(
+            name="Library game", appid=10, library_dir=library_dir
+        )
+        steam_app_factory(name="Main game", appid=10)
+
+        _deny_path_access(
+            monkeypatch, [steamapps_dir],
+            deny_iterdir=False, deny_is_dir=True, deny_stat_children=True
+        )
+
+        path = find_appid_proton_prefix(
+            appid=10, steam_lib_paths=[library_dir, steam_dir]
+        )
+
+        assert path == steam_dir / "steamapps" / "compatdata" / "10" / "pfx"
+        assert any(
+            record.levelname == "WARNING"
+            and (
+                f"Skipping Steam library folder {library_dir} due to "
+                "insufficient permissions"
+            ) in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_find_appid_proton_prefix_unreadable_compatdata(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            monkeypatch, caplog):
+        """
+        Ensure Proton prefix discovery skips a library when the prefix path
+        itself cannot be accessed even though 'steamapps' is visible.
+
+        Regression test for #277
+        """
+        library_dir = steam_library_factory("UnreadableCompatdata")
+        steam_app_factory(
+            name="Library game", appid=10, library_dir=library_dir
+        )
+        steam_app_factory(name="Main game", appid=10)
+
+        prefix_path = (
+            library_dir / "steamapps" / "compatdata" / "10" / "pfx"
+        )
+        _deny_path_access(
+            monkeypatch, [prefix_path],
+            deny_iterdir=False, deny_is_dir=True
+        )
+
+        path = find_appid_proton_prefix(
+            appid=10, steam_lib_paths=[library_dir, steam_dir]
+        )
+
+        assert path == steam_dir / "steamapps" / "compatdata" / "10" / "pfx"
+        assert any(
+            record.levelname == "WARNING"
+            and (
+                f"Skipping Steam library folder {library_dir} due to "
+                "insufficient permissions"
+            ) in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_get_steam_apps_unreadable_steamapps_glob(
+            self, steam_app_factory, steam_library_factory, steam_dir,
+            steam_root, monkeypatch, caplog):
+        """
+        Ensure get_steam_apps skips a library if globbing app manifests
+        raises PermissionError.
+
+        Regression test for #277
+        """
+        steam_app_factory(name="Readable game", appid=10)
+        library_dir = steam_library_factory("UnreadableManifests")
+        steam_app_factory(
+            name="Hidden game", appid=20, library_dir=library_dir
+        )
+
+        _deny_path_access(
+            monkeypatch, [library_dir / "steamapps"],
+            deny_iterdir=False, deny_glob=True
+        )
+
+        steam_apps = get_steam_apps(
+            steam_root=steam_root,
+            steam_path=steam_dir,
+            steam_lib_paths=[steam_dir, library_dir]
+        )
+
+        assert any(app.name == "Readable game" for app in steam_apps)
+        assert not any(app.name == "Hidden game" for app in steam_apps)
+        assert any(
+            record.levelname == "WARNING"
+            and (
+                f"Skipping library folder {library_dir} due to insufficient "
+                "permissions"
+            ) in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_get_custom_windows_shortcuts_unreadable_library(
+            self, steam_dir, shortcut_factory, steam_library_factory,
+            monkeypatch):
+        """
+        Ensure custom shortcut discovery does not crash when a configured
+        Steam library folder cannot be accessed. This is the crash path
+        reported when get_steam_apps continues on to shortcut discovery.
+
+        Regression test for #277
+        """
+        shortcut_factory(install_dir="fake/path/", name="fakegame.exe")
+        library_dir = steam_library_factory("UnreadableLibrary")
+        (library_dir / "steamapps").mkdir()
+
+        _deny_path_access(monkeypatch, [library_dir])
+
+        shortcut_apps = get_custom_windows_shortcuts(
+            steam_dir, steam_lib_paths=[library_dir, steam_dir]
+        )
+
+        assert len(shortcut_apps) == 1
+        assert shortcut_apps[0].name == "Non-Steam shortcut: fakegame.exe"
+
+    def test_steam_app_prefix_path_exists_permission_denied(
+            self, steam_app_factory, monkeypatch, caplog):
+        """
+        Ensure SteamApp.prefix_path_exists returns False instead of raising
+        when the prefix directory cannot be accessed
+        """
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        _deny_path_access(
+            monkeypatch, [steam_app.prefix_path],
+            deny_iterdir=False, deny_is_dir=True
+        )
+
+        assert steam_app.prefix_path_exists is False
+        assert any(
+            record.levelname == "WARNING"
+            and "Could not check Proton prefix" in record.getMessage()
+            for record in caplog.records
+        )

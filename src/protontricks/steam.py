@@ -117,10 +117,18 @@ class SteamApp(object):
 
         # 'pfx' directory is incomplete until the game has been launched
         # once, so check for 'pfx.lock' as well
-        return (
-            self.prefix_path.is_dir()
-            and (self.prefix_path.parent / "pfx.lock").is_file()
-        )
+        try:
+            return (
+                self.prefix_path.is_dir()
+                and (self.prefix_path.parent / "pfx.lock").is_file()
+            )
+        except PermissionError:
+            logger.warning(
+                "Could not check Proton prefix %s due to insufficient "
+                "permissions",
+                self.prefix_path
+            )
+            return False
 
     def name_contains(self, s):
         """
@@ -417,6 +425,13 @@ def _get_steamapps_subdirs(path):
     except FileNotFoundError:
         # Directory does not exist
         return []
+    except PermissionError:
+        # Directory exists but cannot be accessed
+        logger.warning(
+            "Skipping Steam library folder %s due to insufficient permissions",
+            path
+        )
+        return []
 
     # Sort entries so that 'steamapps' is listed first, as it's the default
     # directory name that Steam uses and should thus be prioritized
@@ -445,15 +460,35 @@ def find_steam_installations():
         except FileNotFoundError:
             # Directory does not exist
             return False
+        except PermissionError:
+            # Directory exists but cannot be accessed
+            logger.warning(
+                "Skipping Steam directory %s due to insufficient permissions",
+                path
+            )
+            return False
 
     def has_runtime_dir(path):
-        return (path / "ubuntu12_32").is_dir()
+        try:
+            return (path / "ubuntu12_32").is_dir()
+        except PermissionError:
+            logger.warning(
+                "Could not check Steam runtime directory in %s due to "
+                "insufficient permissions",
+                path
+            )
+            return False
 
     # as far as @admalledd can tell,
     # this should always be correct for the tools root:
     steam_root = (Path.home() / ".steam" / "root").resolve()
 
-    if not (steam_root / "ubuntu12_32").is_dir():
+    try:
+        steam_root_has_runtime = (steam_root / "ubuntu12_32").is_dir()
+    except PermissionError:
+        steam_root_has_runtime = False
+
+    if not steam_root_has_runtime:
         # Check that runtime dir exists, if not make root=path and hope
         steam_root = None
 
@@ -1216,7 +1251,7 @@ def find_appid_proton_prefix(appid, steam_lib_paths):
         try:
             # 'pfx.lock' is modified on game launch
             return (prefix_path.parent / "pfx.lock").stat().st_mtime
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             return 0
 
     candidates = []
@@ -1225,8 +1260,16 @@ def find_appid_proton_prefix(appid, steam_lib_paths):
         steamapps_dirs = _get_steamapps_subdirs(path)
         for steamapps_path in steamapps_dirs:
             prefix_path = steamapps_path / "compatdata" / str(appid) / "pfx"
-            if prefix_path.is_dir():
-                candidates.append(prefix_path)
+            try:
+                if prefix_path.is_dir():
+                    candidates.append(prefix_path)
+            except PermissionError:
+                logger.warning(
+                    "Skipping Steam library folder %s due to insufficient "
+                    "permissions",
+                    path
+                )
+                break
 
     logger.debug(
         "Found compatdata directories for app %s: %s", appid, candidates
@@ -1354,13 +1397,25 @@ def get_steam_lib_paths(steam_path):
             # directory appears nonexistent.
             return Path(path)
 
+        def _candidate_has_steamapps(candidate):
+            """
+            Return True if the candidate library folder contains a
+            'steamapps' subdirectory. Unreadable candidates are treated
+            as not containing one so they can still be returned and
+            skipped later with a warning.
+            """
+            try:
+                return any(
+                    entry.name.lower() == "steamapps"
+                    for entry in candidate.iterdir()
+                )
+            except (FileNotFoundError, PermissionError, NotADirectoryError):
+                return False
+
         # In case of multiple matches, prioritize those that contain
         # a 'steamapps' subdirectory
         candidates.sort(
-            key=lambda path: any(
-                path.name.lower() == "steamapps"
-                for path in path.iterdir()
-            ),
+            key=_candidate_has_steamapps,
             reverse=True
         )
 
@@ -1854,11 +1909,26 @@ def get_steam_apps(steam_root, steam_path, steam_lib_paths):
         steamapps_dirs = _get_steamapps_subdirs(path)
 
         try:
-            appmanifest_paths = steamapps_dirs[0].glob("appmanifest_*.acf")
+            appmanifest_paths = list(
+                steamapps_dirs[0].glob("appmanifest_*.acf")
+            )
         except IndexError:
+            # `_get_steamapps_subdirs` already logs a warning if the library
+            # folder exists but cannot be accessed.
+            try:
+                next(path.iterdir(), None)
+            except (FileNotFoundError, PermissionError):
+                continue
+
             logger.warning(
                 "No 'steamapps' directory was found at %s", str(path)
             )
+        except PermissionError:
+            logger.warning(
+                "Skipping library folder %s due to insufficient permissions",
+                str(path)
+            )
+            continue
 
         if len(steamapps_dirs) > 1:
             # Log a warning if multiple 'steamapps' directories with different
