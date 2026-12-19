@@ -309,13 +309,26 @@ class SteamApp(object):
         #
         # Use case-insensitive field names to deal with these.
         app_state = lower_dict(app_state)
-        appid = int(app_state["appid"])
+
+        try:
+            appid = int(app_state["appid"])
+        except (KeyError, ValueError, TypeError):
+            logger.warning(
+                "Skipping appmanifest missing 'appid' field: %s", path
+            )
+            return None
 
         try:
             name = app_state["name"]
         except KeyError:
             # Older app installations also use `userconfig/name`
-            name = app_state["userconfig"]["name"]
+            try:
+                name = app_state["userconfig"]["name"]
+            except (KeyError, TypeError):
+                logger.warning(
+                    "Skipping appmanifest missing 'name' field: %s", path
+                )
+                return None
 
         # Proton prefix may exist on a different library
         prefix_path = find_appid_proton_prefix(
