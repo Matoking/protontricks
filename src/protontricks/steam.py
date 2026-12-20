@@ -260,6 +260,15 @@ class SteamApp(object):
                 path
             )
             return None
+        except FileNotFoundError:
+            # Skip the appmanifest if it is missing. This can happen if the
+            # path is a dangling symlink, or if the file disappears between
+            # being listed and being read.
+            logger.warning(
+                "Skipping appmanifest %s because the file was not found",
+                path
+            )
+            return None
 
         try:
             vdf_data = lower_dict(vdf.loads(content))

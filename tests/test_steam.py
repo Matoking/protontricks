@@ -155,6 +155,51 @@ class TestSteamApp:
             "to insufficient permissions"
         )
 
+    def test_steam_app_from_appmanifest_missing_file(
+            self, steam_app_factory, caplog):
+        """
+        Test trying to read a SteamApp manifest that does not exist
+        """
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        appmanifest_path = \
+            Path(steam_app.install_path).parent.parent / "appmanifest_10.acf"
+        appmanifest_path.unlink()
+
+        assert not SteamApp.from_appmanifest(
+            path=appmanifest_path, steam_lib_paths=[]
+        )
+
+        record = caplog.records[-1]
+        assert record.getMessage() == (
+            f"Skipping appmanifest {appmanifest_path} because the file "
+            "was not found"
+        )
+
+    def test_steam_app_from_appmanifest_dangling_symlink(
+            self, steam_app_factory, caplog):
+        """
+        Test trying to read a SteamApp manifest that is a dangling symlink
+        """
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        appmanifest_path = \
+            Path(steam_app.install_path).parent.parent / "appmanifest_10.acf"
+        appmanifest_path.unlink()
+        appmanifest_path.symlink_to(
+            appmanifest_path.parent / "missing_appmanifest.acf"
+        )
+
+        assert not SteamApp.from_appmanifest(
+            path=appmanifest_path, steam_lib_paths=[]
+        )
+
+        record = caplog.records[-1]
+        assert record.getMessage() == (
+            f"Skipping appmanifest {appmanifest_path} because the file "
+            "was not found"
+        )
+
     def test_steam_app_proton_dist_path(self, default_proton):
         """
         Check that correct path to Proton binarires and libraries is found
@@ -1399,6 +1444,40 @@ class TestGetSteamApps:
 
         warning = warnings[-1]
         assert f"{library_dir_b} not found." in warning.message
+
+    def test_get_steam_apps_dangling_appmanifest_symlink(
+            self, steam_app_factory, steam_dir, steam_root, caplog):
+        """
+        Create a dangling appmanifest symlink and ensure get_steam_apps
+        skips it with a warning instead of crashing
+        """
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        appmanifest_path = \
+            Path(steam_app.install_path).parent.parent / "appmanifest_10.acf"
+        appmanifest_path.unlink()
+        appmanifest_path.symlink_to(
+            appmanifest_path.parent / "missing_appmanifest.acf"
+        )
+
+        steam_apps = get_steam_apps(
+            steam_root=steam_root,
+            steam_path=steam_dir,
+            steam_lib_paths=[steam_dir]
+        )
+
+        assert all(app.appid != 10 for app in steam_apps)
+
+        warnings = [
+            record for record in caplog.records
+            if record.levelname == "WARNING"
+            and str(appmanifest_path) in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert warnings[0].getMessage() == (
+            f"Skipping appmanifest {appmanifest_path} because the file "
+            "was not found"
+        )
 
     def test_get_custom_compat_tool_installed_outside_steam(
             self, custom_proton_factory, steam_dir, steam_root, tmpdir):
