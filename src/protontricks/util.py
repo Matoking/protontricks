@@ -368,6 +368,195 @@ def _get_fixed_locale_env():
     return fixed_env
 
 
+_PROC_PATH = Path("/proc")
+_MUTTER_XWAYLAND_AUTH_PREFIX = ".mutter-Xwaylandauth."
+
+
+def _normalize_local_display(display):
+    """
+    Normalize a local X11 DISPLAY string (e.g. ":0.0" or "unix:0") to ":<num>".
+    Return None if DISPLAY is unset or refers to a non-local display.
+    """
+    if not display:
+        return None
+
+    if display.startswith("unix:"):
+        display = display[len("unix"):]
+
+    if not display.startswith(":"):
+        return None
+
+    return display.split(".", 1)[0]
+
+
+def _get_readable_file_mtime(path):
+    """
+    Return st_mtime_ns if 'path' is a readable regular file (not a symlink),
+    otherwise return None.
+    """
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+
+    if not stat.S_ISREG(st.st_mode) or not os.access(path, os.R_OK):
+        return None
+
+    return st.st_mtime_ns
+
+
+def _find_xwayland_auth_from_proc(display=None):
+    """
+    Find the active Xauthority file passed via '-auth' to a running Xwayland
+    process owned by the current user.
+    """
+    try:
+        entries = list(_PROC_PATH.iterdir())
+    except OSError:
+        return None
+
+    current_uid = os.getuid()
+    candidates = []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+
+        try:
+            if entry.stat().st_uid != current_uid:
+                continue
+            raw_cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+
+        args = [
+            os.fsdecode(arg)
+            for arg in raw_cmdline.split(b"\x00")
+            if arg
+        ]
+        if not args or os.path.basename(args[0]) != "Xwayland":
+            continue
+
+        proc_display = None
+        auth_path = None
+        idx = 1
+        while idx < len(args):
+            arg = args[idx]
+            if arg == "-auth" and idx + 1 < len(args):
+                auth_path = args[idx + 1]
+                idx += 2
+                continue
+            if proc_display is None and arg.startswith(":"):
+                proc_display = _normalize_local_display(arg)
+            idx += 1
+
+        if not auth_path:
+            continue
+
+        if (
+            display is not None
+            and proc_display is not None
+            and proc_display != display
+        ):
+            continue
+
+        mtime_ns = _get_readable_file_mtime(Path(auth_path))
+        if mtime_ns is None:
+            continue
+
+        matches_display = display is not None and proc_display == display
+        candidates.append((matches_display, mtime_ns, auth_path))
+
+    if not candidates:
+        return None
+
+    candidates.sort(reverse=True)
+    return candidates[0][2]
+
+
+def _find_mutter_xwayland_auth(runtime_dir):
+    """
+    Find the newest readable Mutter Xwayland authority file in
+    XDG_RUNTIME_DIR ('.mutter-Xwaylandauth.*').
+    """
+    if not runtime_dir:
+        return None
+
+    runtime_path = Path(runtime_dir)
+    try:
+        if not runtime_path.is_dir():
+            return None
+        matches = list(runtime_path.glob(f"{_MUTTER_XWAYLAND_AUTH_PREFIX}*"))
+    except OSError:
+        return None
+
+    candidates = []
+    for path in matches:
+        mtime_ns = _get_readable_file_mtime(path)
+        if mtime_ns is None:
+            continue
+        candidates.append((mtime_ns, str(path)))
+
+    if not candidates:
+        return None
+
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def _get_xauthority_env(orig_env):
+    """
+    Return a dict containing XAUTHORITY if running under Wayland and
+    XAUTHORITY is unset (or points to a deleted Mutter Xwayland authority
+    file).
+
+    Under GNOME Wayland (Mutter), Xwayland stores its X11 magic cookie in
+    '$XDG_RUNTIME_DIR/.mutter-Xwaylandauth.*' rather than '~/.Xauthority'.
+    If XAUTHORITY is not propagated into the environment, Wine and
+    pressure-vessel cannot authenticate with Xwayland.
+    """
+    existing_xauthority = orig_env.get("XAUTHORITY")
+    if existing_xauthority:
+        is_stale_mutter_auth = (
+            os.path.basename(existing_xauthority).startswith(
+                _MUTTER_XWAYLAND_AUTH_PREFIX
+            )
+            and _get_readable_file_mtime(Path(existing_xauthority)) is None
+        )
+        if not is_stale_mutter_auth:
+            return {}
+
+    is_wayland = (
+        bool(orig_env.get("WAYLAND_DISPLAY"))
+        or orig_env.get("XDG_SESSION_TYPE") == "wayland"
+    )
+    if not is_wayland:
+        return {}
+
+    raw_display = orig_env.get("DISPLAY")
+    local_display = _normalize_local_display(raw_display)
+    if raw_display and local_display is None:
+        # Non-local DISPLAY (e.g. SSH X11 forwarding); don't override with
+        # local Xwayland credentials.
+        return {}
+
+    xauthority = _find_xwayland_auth_from_proc(display=local_display)
+    if not xauthority:
+        xauthority = _find_mutter_xwayland_auth(
+            orig_env.get("XDG_RUNTIME_DIR")
+        )
+
+    if not xauthority:
+        return {}
+
+    logger.info(
+        "XAUTHORITY environment variable is missing or invalid under Wayland. "
+        "Using discovered Xwayland authority file: %s",
+        xauthority
+    )
+    return {"XAUTHORITY": xauthority}
+
+
 _DLL_OVERRIDES = {
     "beclient": "b,n",
     "beclient_x64": "b,n",
@@ -585,6 +774,9 @@ def run_command(
 
     # Fix the locale for Steam Deck, if necessary
     wine_environ.update(_get_fixed_locale_env())
+
+    # Discover Xwayland authority file on Wayland if XAUTHORITY is missing
+    wine_environ.update(_get_xauthority_env(orig_env=wine_environ))
 
     # Set various Proton related environment variables
     wine_environ.update(
