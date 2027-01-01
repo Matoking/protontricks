@@ -155,6 +155,7 @@ def _run_gui(args, input_=None, strip_nonascii=False):
 
         raise
 
+
 def show_text_dialog(
         title,
         text,
@@ -177,8 +178,9 @@ def show_text_dialog(
 
     def _get_yad_args():
         args = [
-            "yad", "--text-info", "--window-icon", window_icon,
-            "--title", title, "--width", str(width), "--height", str(height),
+            "yad", "--name", "protontricks",
+            "--text-info", "--title", title,
+            "--width", str(width), "--height", str(height),
             f"--button={ok_label}:0", "--wrap",
             "--margins", "2", "--center"
         ]
@@ -218,8 +220,9 @@ def select_steam_installation(steam_installations):
     """
     def _get_yad_args():
         return [
-            "yad", "--list", "--no-headers", "--center",
-            "--window-icon", "wine",
+            "yad", "--name", "protontricks",
+            "--list", "--no-headers", "--center",
+            "--window-icon", "protontricks",
             # Disabling markup means we won't have to escape special characters
             "--no-markup",
             "--width", "600", "--height", "400",
@@ -305,7 +308,8 @@ def select_steam_app_with_gui(steam_apps, steam_path, title=None):
     """
     def _get_yad_args():
         return [
-            "yad", "--list", "--no-headers", "--center",
+            "yad", "--name", "protontricks",
+            "--list", "--no-headers", "--center",
             "--window-icon", "wine",
             # Disabling markup means we won't have to escape special characters
             "--no-markup",

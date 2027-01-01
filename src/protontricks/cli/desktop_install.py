@@ -1,4 +1,5 @@
 import argparse
+import shutil
 import sys
 from pathlib import Path
 from subprocess import run
@@ -15,7 +16,21 @@ def install_desktop_entries():
 
     :returns: Directory containing the installed .desktop files
     """
-    applications_dir = Path.home() / ".local" / "share" / "applications"
+    xdg_data_dir = Path.home() / ".local" / "share"
+
+    # Install icon
+    icon_dir_path = xdg_data_dir / "icons/hicolor/scalable/apps"
+    icon_path_resolver = importlib.resources.path(
+        "protontricks.data.share.icons.hicolor.scalable.apps",
+        "protontricks.svg"
+    )
+
+    with icon_path_resolver as icon_path:
+        icon_dir_path.mkdir(exist_ok=True, parents=True)
+        shutil.copy(icon_path, icon_dir_path / "protontricks.svg")
+
+    # Install desktop file
+    applications_dir = xdg_data_dir / "applications"
     applications_dir.mkdir(parents=True, exist_ok=True)
 
     desktop_path_resolver = importlib.resources.path(
@@ -32,7 +47,7 @@ def install_desktop_entries():
             str(desktop_path), str(launch_path)
         ], check=True)
 
-    return applications_dir
+    return xdg_data_dir
 
 
 def cli(args=None):
@@ -56,7 +71,7 @@ def main(args=None):
     # This doesn't really do much except accept `--help`
     parser.parse_args(args)
 
-    print("Installing .desktop files for the local user...")
+    print("Installing desktop integration for the local user...")
     install_dir = install_desktop_entries()
     print(f"\nDone. Files have been installed under {install_dir}")
     print("The Protontricks shortcut and desktop integration should now work.")

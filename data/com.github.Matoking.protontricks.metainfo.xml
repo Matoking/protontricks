@@ -4,7 +4,11 @@
   <name>Protontricks</name>
   <summary>Apps and fixes for Proton games</summary>
   <summary xml:lang="ru">Программы и исправления для игр на Proton</summary>
-  <icon type="stock">wine</icon>
+  <icon type="stock">protontricks</icon>
+  <branding>
+    <color type="primary" scheme_preference="light">#99c1f1</color>
+    <color type="primary" scheme_preference="dark">#0f51a2</color>
+  </branding>
   <provides>
     <binary>protontricks</binary>
     <binary>protontricks-launch</binary>
