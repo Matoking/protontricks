@@ -26,6 +26,37 @@ function log () {
     >&2 echo "protontricks - $(basename "$0") $$: $*"
 }
 
+function normalize_path () {
+    local path="$1"
+    while [[ "$path" != "/" && "$path" == */ ]]; do
+        path="${path%/}"
+    done
+    printf '%s' "$path"
+}
+
+function proc_has_wineprefix () {
+    local environ_path="$1"
+    local expected_prefix="$2"
+    local entry
+
+    if [[ ! -r "$environ_path" ]]; then
+        return 1
+    fi
+
+    {
+        while IFS= read -r -d '' entry || [[ -n "$entry" ]]; do
+            if [[ "$entry" == "WINEPREFIX="* ]]; then
+                if [[ "$(normalize_path "${entry#WINEPREFIX=}")" = "$expected_prefix" ]]; then
+                    return 0
+                fi
+                return 1
+            fi
+        done
+    } < "$environ_path" 2>/dev/null || return 1
+
+    return 1
+}
+
 function cleanup () {
     # Remove the 'keepalive' file in the temp directory. This will prompt
     # the Wine process to stop execution.
@@ -52,10 +83,11 @@ while [[ -f "$PROTONTRICKS_TEMP_PATH/keepalive" ]]; do
 
         log_info "'wineserver -w' was called, waiting until all processes are finished..."
 
+        normalized_wineprefix=$(normalize_path "$WINEPREFIX")
         while [[ "$wineserver_finished" = false ]]; do
             wineserver_finished=true
             while read -r pid; do
-                if [[ "$pid" = "$$" ]]; then
+                if [[ -z "$pid" || "$pid" = "$$" ]]; then
                     continue
                 fi
 
@@ -64,10 +96,10 @@ while [[ -f "$PROTONTRICKS_TEMP_PATH/keepalive" ]]; do
                     continue
                 fi
 
-                if [[ $(xargs -0 -L1 -a "/proc/${pid}/environ" | grep "^WINEPREFIX=${WINEPREFIX}") ]] &> /dev/null; then
+                if proc_has_wineprefix "/proc/${pid}/environ" "$normalized_wineprefix"; then
                     wineserver_finished=false
                 fi
-            done < <(pgrep wineserver)
+            done < <(pgrep wineserver || true)
             sleep 0.25
         done
 
