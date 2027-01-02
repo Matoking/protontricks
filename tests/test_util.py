@@ -1,5 +1,7 @@
+import os
 import shutil
 import stat
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -348,6 +350,470 @@ class TestRunCommand:
 
         command = command_mock.commands[-1]
         assert command.env["WINEPREFIX"] == "/custom/path/pfx"
+
+    def test_explicit_xauthority_preserved(
+            self, default_new_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock):
+        """
+        Test that an explicitly set XAUTHORITY is preserved for both
+        bwrap-launcher and the executed command even when Mutter Xwayland
+        auth files exist in XDG_RUNTIME_DIR
+        """
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        (runtime_dir / ".mutter-Xwaylandauth.OTHER").write_bytes(b"cookie")
+
+        fake_proc = tmp_path / "proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        explicit_auth = str(tmp_path / "custom-xauthority")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        monkeypatch.setenv("XAUTHORITY", explicit_auth)
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_new_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+            use_steam_runtime=True,
+        )
+
+        launcher_cmd = next(
+            cmd for cmd in command_mock.commands
+            if isinstance(cmd.args, list)
+            and cmd.args[0].endswith("bwrap-launcher")
+        )
+        target_cmd = command_mock.commands[-1]
+
+        assert launcher_cmd.env["XAUTHORITY"] == explicit_auth
+        assert target_cmd.env["XAUTHORITY"] == explicit_auth
+
+    def test_wayland_missing_xauthority_discovers_mutter_file(
+            self, default_new_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock, caplog):
+        """
+        Test that when XAUTHORITY is unset under Wayland, Protontricks
+        discovers the newest readable '.mutter-Xwaylandauth.*' regular file
+        in XDG_RUNTIME_DIR and passes it to both bwrap-launcher and the command
+        """
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        old_auth = runtime_dir / ".mutter-Xwaylandauth.OLD111"
+        old_auth.write_bytes(b"old-cookie")
+        os.utime(old_auth, (1000, 1000))
+
+        new_auth = runtime_dir / ".mutter-Xwaylandauth.NEW222"
+        new_auth.write_bytes(b"new-cookie")
+        os.utime(new_auth, (2000, 2000))
+
+        # Non-regular entries should be ignored even if newer
+        dir_entry = runtime_dir / ".mutter-Xwaylandauth.DIR333"
+        dir_entry.mkdir()
+        os.utime(dir_entry, (3000, 3000))
+
+        symlink_entry = runtime_dir / ".mutter-Xwaylandauth.LNK444"
+        symlink_entry.symlink_to(old_auth)
+
+        fake_proc = tmp_path / "proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_new_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+            use_steam_runtime=True,
+        )
+
+        launcher_cmd = next(
+            cmd for cmd in command_mock.commands
+            if isinstance(cmd.args, list)
+            and cmd.args[0].endswith("bwrap-launcher")
+        )
+        target_cmd = command_mock.commands[-1]
+
+        assert launcher_cmd.env["XAUTHORITY"] == str(new_auth)
+        assert target_cmd.env["XAUTHORITY"] == str(new_auth)
+        assert any(
+            str(new_auth) in record.getMessage()
+            for record in caplog.records
+            if record.levelname == "INFO"
+        )
+
+    def test_wayland_missing_xauthority_discovers_from_proc_xwayland(
+            self, default_new_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock):
+        """
+        Test that when a running Xwayland process matching DISPLAY exists in
+        /proc, its '-auth' file is preferred over stale files in
+        XDG_RUNTIME_DIR
+        """
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        auth_0 = runtime_dir / ".mutter-Xwaylandauth.DISP0"
+        auth_0.write_bytes(b"cookie0")
+        os.utime(auth_0, (1000, 1000))
+
+        auth_1 = runtime_dir / ".mutter-Xwaylandauth.DISP1"
+        auth_1.write_bytes(b"cookie1")
+        os.utime(auth_1, (1500, 1500))
+
+        # Newer unrelated file in XDG_RUNTIME_DIR that Xwayland isn't using
+        stale_newer = runtime_dir / ".mutter-Xwaylandauth.STALE9"
+        stale_newer.write_bytes(b"stale")
+        os.utime(stale_newer, (9000, 9000))
+
+        fake_proc = tmp_path / "proc"
+        (fake_proc / "not-a-pid").mkdir(parents=True)
+        (fake_proc / "50").mkdir(parents=True)
+        (fake_proc / "50" / "cmdline").write_bytes(b"/usr/bin/bash\x00")
+        (fake_proc / "75").mkdir(parents=True)
+        (fake_proc / "75" / "cmdline").write_bytes(
+            b"\x00".join([b"/usr/bin/Xwayland", b":2", b"-rootless", b""])
+        )
+        (fake_proc / "100").mkdir(parents=True)
+        (fake_proc / "100" / "cmdline").write_bytes(
+            b"\x00".join([
+                b"/usr/bin/Xwayland", b":0", b"-rootless",
+                b"-auth", os.fsencode(auth_0), b""
+            ])
+        )
+        (fake_proc / "200").mkdir(parents=True)
+        (fake_proc / "200" / "cmdline").write_bytes(
+            b"\x00".join([
+                b"/usr/bin/Xwayland", b":1", b"-rootless",
+                b"-auth", os.fsencode(auth_1), b""
+            ])
+        )
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", "unix:1.0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_new_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+            use_steam_runtime=True,
+        )
+
+        launcher_cmd = next(
+            cmd for cmd in command_mock.commands
+            if isinstance(cmd.args, list)
+            and cmd.args[0].endswith("bwrap-launcher")
+        )
+        target_cmd = command_mock.commands[-1]
+
+        assert launcher_cmd.env["XAUTHORITY"] == str(auth_1)
+        assert target_cmd.env["XAUTHORITY"] == str(auth_1)
+
+    def test_wayland_stale_mutter_xauthority_replaced(
+            self, default_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock):
+        """
+        Test that a stale XAUTHORITY pointing to a deleted Mutter Xwayland
+        auth file is replaced with the active one
+        """
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        active_auth = runtime_dir / ".mutter-Xwaylandauth.ACTIVE"
+        active_auth.write_bytes(b"active-cookie")
+
+        fake_proc = tmp_path / "proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        monkeypatch.setenv(
+            "XAUTHORITY", str(runtime_dir / ".mutter-Xwaylandauth.DELETED")
+        )
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+        )
+
+        assert command_mock.commands[-1].env["XAUTHORITY"] == str(active_auth)
+
+    def test_wayland_missing_xauthority_no_files_no_crash(
+            self, default_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock):
+        """
+        Test that missing XAUTHORITY on Wayland does not crash when no
+        Xwayland auth files exist
+        """
+        runtime_dir = tmp_path / "empty-runtime"
+        runtime_dir.mkdir()
+
+        fake_proc = tmp_path / "proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+        )
+
+        assert "XAUTHORITY" not in command_mock.commands[-1].env
+
+    def test_x11_session_does_not_use_mutter_xauthority(
+            self, default_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock):
+        """
+        Test that a non-Wayland (X11) session does not pick up stale Mutter
+        Xwayland auth files from XDG_RUNTIME_DIR
+        """
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        (runtime_dir / ".mutter-Xwaylandauth.STALE").write_bytes(b"stale")
+
+        fake_proc = tmp_path / "proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+        )
+
+        assert "XAUTHORITY" not in command_mock.commands[-1].env
+
+    def test_remote_display_does_not_use_local_xauthority(
+            self, default_proton, steam_app_factory, tmp_path,
+            monkeypatch, command_mock):
+        """
+        Test that a remote DISPLAY (e.g. SSH X11 forwarding) does not get
+        overridden with a local Xwayland auth file
+        """
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        (runtime_dir / ".mutter-Xwaylandauth.LOCAL").write_bytes(b"local")
+
+        fake_proc = tmp_path / "proc"
+        fake_proc.mkdir()
+        monkeypatch.setattr(
+            "protontricks.util._PROC_PATH", fake_proc, raising=False
+        )
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", "localhost:10.0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+        run_command(
+            winetricks_path=Path("/usr/bin/winetricks"),
+            proton_app=default_proton,
+            steam_app=steam_app,
+            command=["/bin/env"],
+        )
+
+        assert "XAUTHORITY" not in command_mock.commands[-1].env
+
+
+class TestLauncherScripts:
+    def test_bwrap_launcher_preserves_xauthority(
+            self, default_new_proton, steam_app_factory, tmp_path):
+        """
+        Test that the generated bwrap-launcher script passes XAUTHORITY
+        through in the environment to Steam Runtime's 'run' script
+        """
+        wine_bin_dir = create_wine_bin_dir(default_new_proton)
+        bwrap_launcher = wine_bin_dir / "bwrap-launcher"
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        # Syntax check bwrap-launcher
+        subprocess.run(["/bin/bash", "-n", str(bwrap_launcher)], check=True)
+
+        fake_runtime = tmp_path / "fake-runtime"
+        fake_runtime.mkdir()
+        capture_file = tmp_path / "bwrap-env.txt"
+        fake_run = fake_runtime / "run"
+        fake_run.write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            printf 'XAUTHORITY=%s\\n' "$XAUTHORITY" > "{capture_file}"
+            printf 'DISPLAY=%s\\n' "$DISPLAY" >> "{capture_file}"
+            printf 'ARGS=%s\\n' "$*" >> "{capture_file}"
+        """))
+        fake_run.chmod(0o755)
+
+        auth_file = tmp_path / ".mutter-Xwaylandauth.TEST01"
+        auth_file.write_bytes(b"cookie")
+
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "PROTON_PATH": str(default_new_proton.install_path),
+            "WINEPREFIX": str(steam_app.prefix_path),
+            "STEAM_RUNTIME_PATH": str(fake_runtime),
+            "STEAM_APP_PATH": str(steam_app.install_path),
+            "STEAM_APPID": str(steam_app.appid),
+            "PROTONTRICKS_TEMP_PATH": str(tmp_path),
+            "PROTONTRICKS_SESSION_ID": "testsession",
+            "PROTONTRICKS_LOG_LEVEL": "WARNING",
+            "DISPLAY": ":0",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "XAUTHORITY": str(auth_file),
+        }
+
+        read_fd, write_fd = os.pipe2(0)
+        try:
+            subprocess.run(
+                [str(bwrap_launcher), str(write_fd)],
+                env=env,
+                pass_fds=[write_fd],
+                check=True,
+            )
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+        captured = capture_file.read_text()
+        assert f"XAUTHORITY={auth_file}\n" in captured
+        assert "DISPLAY=:0\n" in captured
+
+    def test_wine_launch_script_bwrap_and_direct_xauthority(
+            self, default_new_proton, steam_app_factory, tmp_path):
+        """
+        Test that wine_launch.sh:
+        - in bwrap host mode, does NOT pass --pass-env XAUTHORITY/DISPLAY/
+          WAYLAND_DISPLAY to steam-runtime-launch-client (preserving the
+          container's pressure-vessel Xauthority mapping), while passing
+          other env vars
+        - in inside-container and non-bwrap modes, preserves XAUTHORITY when
+          exec'ing the Wine binary
+        """
+        wine_bin_dir = create_wine_bin_dir(default_new_proton)
+        wine_proxy = wine_bin_dir / "wine"
+        steam_app = steam_app_factory(name="Fake game", appid=10)
+
+        # Syntax check wine_launch.sh
+        subprocess.run(["/bin/bash", "-n", str(wine_proxy)], check=True)
+
+        fake_runtime = tmp_path / "fake-runtime"
+        pv_bin = fake_runtime / "pressure-vessel" / "bin"
+        pv_bin.mkdir(parents=True)
+        launch_capture = tmp_path / "launch-client-args.txt"
+        fake_launch_client = pv_bin / "steam-runtime-launch-client"
+        fake_launch_client.write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            printf '%s\\n' "$@" > "{launch_capture}"
+        """))
+        fake_launch_client.chmod(0o755)
+
+        fake_proton_bin = tmp_path / "proton-bin"
+        fake_proton_bin.mkdir()
+        wine_capture = tmp_path / "wine-env.txt"
+        fake_wine = fake_proton_bin / "wine"
+        fake_wine.write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            printf 'XAUTHORITY=%s\\n' "$XAUTHORITY" > "{wine_capture}"
+        """))
+        fake_wine.chmod(0o755)
+
+        auth_file = tmp_path / ".mutter-Xwaylandauth.TEST02"
+        auth_file.write_bytes(b"cookie")
+
+        base_env = {
+            "PATH": "/usr/bin:/bin",
+            "PROTON_PATH": str(default_new_proton.install_path),
+            "PROTON_BIN_PATH": str(fake_proton_bin),
+            "PROTON_LD_LIBRARY_PATH": str(tmp_path / "lib"),
+            "WINEPREFIX": str(steam_app.prefix_path),
+            "STEAM_RUNTIME_PATH": str(fake_runtime),
+            "STEAM_APPID": str(steam_app.appid),
+            "PROTONTRICKS_TEMP_PATH": str(tmp_path),
+            "PROTONTRICKS_SESSION_ID": "testsession",
+            "PROTONTRICKS_LOG_LEVEL": "WARNING",
+            "DISPLAY": ":0",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "XAUTHORITY": str(auth_file),
+        }
+
+        # 1. bwrap host mode: invokes steam-runtime-launch-client without
+        #    overwriting container's XAUTHORITY/DISPLAY/WAYLAND_DISPLAY
+        bwrap_env = dict(base_env, PROTONTRICKS_STEAM_RUNTIME="bwrap")
+        subprocess.run(
+            [str(wine_proxy), "--version"], env=bwrap_env, check=True
+        )
+
+        launch_args = launch_capture.read_text().splitlines()
+        pass_env_vars = {
+            launch_args[i + 1]
+            for i, arg in enumerate(launch_args)
+            if arg == "--pass-env" and i + 1 < len(launch_args)
+        }
+        assert "WINEPREFIX" in pass_env_vars
+        assert "XAUTHORITY" not in pass_env_vars
+        assert "DISPLAY" not in pass_env_vars
+        assert "WAYLAND_DISPLAY" not in pass_env_vars
+
+        # 2. Inside container mode: preserves container XAUTHORITY
+        inside_env = dict(
+            base_env,
+            PROTONTRICKS_STEAM_RUNTIME="bwrap",
+            PROTONTRICKS_INSIDE_STEAM_RUNTIME="1",
+            PROTONTRICKS_FIRST_START="1",
+            XAUTHORITY="/run/pressure-vessel/Xauthority",
+        )
+        subprocess.run(
+            [str(wine_proxy), "--version"], env=inside_env, check=True
+        )
+        assert (
+            "XAUTHORITY=/run/pressure-vessel/Xauthority\n"
+            == wine_capture.read_text()
+        )
+
+        # 3. Direct (non-bwrap) mode: preserves host/discovered XAUTHORITY
+        direct_env = dict(base_env, PROTONTRICKS_STEAM_RUNTIME="off")
+        subprocess.run(
+            [str(wine_proxy), "--version"], env=direct_env, check=True
+        )
+        assert f"XAUTHORITY={auth_file}\n" == wine_capture.read_text()
 
 
 class TestLowerDict:
