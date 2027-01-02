@@ -30,6 +30,14 @@ function log () {
     >&2 echo "protontricks - $(basename "$0") $$: $*"
 }
 
+function normalize_path () {
+    local path="$1"
+    while [[ "$path" != "/" && "$path" == */ ]]; do
+        path="${path%/}"
+    done
+    printf '%s' "$path"
+}
+
 BLACKLISTED_ROOT_DIRS=(
     /bin /dev /lib /lib64 /proc /run /sys /var /usr
 )
@@ -46,7 +54,14 @@ for dir in /* ; do
     if [[ ! -d "$dir" ]]; then
         continue
     fi
-    if [[ " ${BLACKLISTED_ROOT_DIRS[*]} " =~ " $dir " ]]; then
+    is_blacklisted=false
+    for blacklisted_dir in "${BLACKLISTED_ROOT_DIRS[@]}"; do
+        if [[ "$dir" = "$blacklisted_dir" ]]; then
+            is_blacklisted=true
+            break
+        fi
+    done
+    if [[ "$is_blacklisted" = true ]]; then
         continue
     fi
     mount_dirs+=("$dir")
@@ -66,6 +81,7 @@ for dir in "${ADDITIONAL_MOUNT_DIRS[@]}"; do
         continue
     fi
 
+    normalized_dir=$(normalize_path "$dir")
     already_mounted=false
     # Check if the additional mount directory is already covered by one
     # of the existing root directories.
@@ -74,7 +90,10 @@ for dir in "${ADDITIONAL_MOUNT_DIRS[@]}"; do
     # we'll want to ensure it's mounted even if we're not mounting the entire
     # root directory.
     for mount_dir in "${mount_dirs[@]}"; do
-        if [[ "$dir" =~ ^$mount_dir ]]; then
+        normalized_mount_dir=$(normalize_path "$mount_dir")
+        if [[ "$normalized_mount_dir" = "/" \
+              || "$normalized_dir" = "$normalized_mount_dir" \
+              || "$normalized_dir" == "${normalized_mount_dir}/"* ]]; then
             # This directory is already covered by one of the existing mount
             # points
             already_mounted=true
@@ -83,7 +102,7 @@ for dir in "${ADDITIONAL_MOUNT_DIRS[@]}"; do
     done
 
     if [[ "$already_mounted" = false ]]; then
-        mount_dirs+=("$dir")
+        mount_dirs+=("$normalized_dir")
     fi
 done
 
